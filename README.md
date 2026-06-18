@@ -36,6 +36,49 @@ This sample uses the Event Grid source type for the Blob trigger, which provides
 
 The Event Grid approach is recommended for all new Blob trigger implementations, especially when using Flex Consumption plans where the traditional storage polling method isn't available.
 
+## Two Deployment Paths: Simple and Advanced
+
+This template supports **two distinct deployment modes**, each optimized for different use cases:
+
+### Path 1: Simple (Default)
+**Best for**: Straightforward document processing pipelines
+
+- **Single Function**: `process_blob_upload` 
+- **Trigger**: Event Grid on blob creation in `unprocessed-pdf` container
+- **Behavior**: Copies PDFs from `unprocessed-pdf` → `processed-pdf`
+- **Use case**: Basic document workflows, proof-of-concepts, demos
+- **Command**: 
+  ```bash
+  azd env new simple
+  azd env set VNET_ENABLED false
+  azd up
+  ```
+
+### Path 2: Advanced
+**Best for**: Enterprise-grade validation, compliance, and data classification
+
+- **Two Functions**:
+  1. **`validate_and_quarantine_blob`**: Validates file type, size, naming policy, and metadata
+     - ✅ Valid files → queued for classification
+     - ❌ Invalid files → moved to `quarantine` with reason codes (as blob tags)
+  2. **`classify_and_tag_blob`**: Applies data classification taxonomy
+     - Applies tags: `tenant-id-hash`, `business-domain`, `doc-type`, `retention-class`, `sensitivity`
+     - Moves files to `classified/{business-domain}/{doc-type}/` with taxonomy tags
+- **SFTP Access**: Enabled on storage account for direct document ingestion
+- **Containers**: 
+  - `ingest` - incoming documents (upload via API or SFTP)
+  - `quarantine` - invalid documents with rejection reasons in tags
+  - `classified` - processed documents with taxonom metadata
+- **Use case**: Financial services, healthcare, legal, any compliance-heavy workflows
+- **Command**:
+  ```bash
+  azd env new advanced
+  azd env set VNET_ENABLED false
+  azd up
+  ```
+
+Both paths support optional VNet isolation by setting `VNET_ENABLED=true` before deployment.
+
 ## Prerequisites
 
 - [Azure Developer CLI](https://learn.microsoft.com/en-us/azure/developer/azure-developer-cli/install-azd)
@@ -175,16 +218,37 @@ Login to the Azure Developer CLI if you haven't already:
 azd auth login
 ```
 
-Run this command from the base folder to provision the function app and other required Azure Azure resources, and deploy your code:
+Choose your deployment path by creating an environment:
+
+### Simple Path (Recommended for getting started)
 
 ```bash
+azd env new simple
+azd env set VNET_ENABLED false
 azd up
 ```
 
-By default, an Azure virtual network is created, a private endpoint is configured on the storage account, and VNet integration is configured on the function app so it can reach the storage account. You can opt-out of a VNet being used in the sample. To do so, use `azd env` to configure `VNET_ENABLED` to `false` before running `azd up`:
+### Advanced Path (Recommended for production/compliance)
 
 ```bash
+azd env new advanced
 azd env set VNET_ENABLED false
+azd up
+```
+
+### With Virtual Network (Secure)
+
+You can enable VNet for either path:
+
+```bash
+# Simple + VNet
+azd env new simple-vnet
+azd env set VNET_ENABLED true
+azd up
+
+# Advanced + VNet
+azd env new advanced-vnet
+azd env set VNET_ENABLED true
 azd up
 ```
 
@@ -198,13 +262,65 @@ The first time you run `azd up` you will be prompted to supply these required de
 
 This `azd up` command will perform the following steps for you:
 
-- Provision a new resource group and all resources needed for the sample
+- Provision a new resource group and all resources needed for your chosen path
 - Deploy the function app code to the function app
-- Run the post-up script from the `scripts` folder to configure the event grid subscription to point to the new function app for any new blobs added to the `unprocessed-pdf` storage container.
+- Run the appropriate post-deployment script to configure Event Grid subscriptions
 
 ## Test on Azure
 
-To test your deployed function, you can upload PDF files to the `unprocessed-pdf` container and verify they are automatically processed and copied to the `processed-pdf` container.
+To test your deployed function, upload files to your chosen container and verify they are processed correctly.
+
+### Simple Path Testing
+
+Upload PDF files to the `unprocessed-pdf` container and verify they are automatically processed and copied to the `processed-pdf` container.
+
+### Advanced Path Testing
+
+#### Upload via SFTP
+
+The advanced path enables SFTP on your storage account. You can upload files directly:
+
+```bash
+# Get your SFTP credentials from deployment output or Azure Portal
+# Storage Account → Security + networking → SFTP
+
+# Example: Connect with SFTP client
+sftp sftp-user-{token}@yourstorageaccount.blob.core.windows.net:22
+cd /ingest
+put myfile.pdf
+```
+
+#### Upload via Azure CLI
+
+```bash
+# Upload a test file to the ingest container
+STORAGE_ACCOUNT=$(azd env get-values | grep "AZURE_STORAGE_ACCOUNT_NAME" | cut -d'=' -f2 | tr -d '"')
+az storage blob upload --account-name $STORAGE_ACCOUNT --container-name ingest --name test-file.pdf --file ./data/Benefit_Options.pdf --auth-mode login
+```
+
+#### Verify Processing
+
+1. **Monitor validation function**:
+   - In Azure Portal, go to your advanced Function App
+   - Check the **Invocations** for `validate_and_quarantine_blob`
+   - Monitor logs to see validation results
+
+2. **Check quarantine for invalid files**:
+   - Navigate to `quarantine` container in your storage account
+   - View blob tags to see rejection reasons:
+     - `quarantine-reason: bad-extension`
+     - `quarantine-reason: oversized`
+     - `quarantine-reason: bad-naming`
+
+3. **Check classified container for valid files**:
+   - Navigate to `classified` container
+   - Verify files are organized by `{business-domain}/{doc-type}/`
+   - View blob tags to see applied taxonomy:
+     - `tenant-id-hash`: Privacy-safe hash of tenant
+     - `business-domain`: finance, hr, ops, legal, marketing
+     - `doc-type`: invoice, contract, report, memo, form
+     - `retention-class`: temp-7d, standard-1y, archive-7y
+     - `sensitivity`: public, internal, confidential, restricted
 
 ### Configure Storage Access (VNet Deployment Only)
 
@@ -290,3 +406,68 @@ When you're done working with your function app and related resources, you can u
 ```bash
 azd down
 ```
+
+## Project Structure
+
+```
+functions-quickstart-python-azd-eventgrid-blob/
+├── src/                          # Simple path function app
+│   ├── function_app.py           # Single processor: process_blob_upload
+│   ├── requirements.txt
+│   └── host.json
+├── src2/                         # Advanced path function app (NEW)
+│   ├── function_app_advanced.py  # Two functions: validate + classify
+│   ├── requirements.txt
+│   └── host.json
+├── infra/
+│   ├── main.bicep                # Orchestrator (supports both paths)
+│   ├── main.parameters.json      # Parameters (includes DEPLOYMENT_MODE)
+│   ├── abbreviations.json
+│   └── app/
+│       ├── processor.bicep       # Function app module (shared)
+│       ├── rbac.bicep            # Role assignments
+│       ├── vnet.bicep            # Virtual network
+│       └── storage-PrivateEndpoint.bicep
+├── scripts/
+│   ├── post-up-simple.ps1        # Simple path: Event Grid setup (Windows)
+│   ├── post-up-simple.sh         # Simple path: Event Grid setup (POSIX)
+│   ├── post-up-advanced.ps1      # Advanced path: Event Grid + SFTP (Windows)
+│   ├── post-up-advanced.sh       # Advanced path: Event Grid + SFTP (POSIX)
+│   ├── post-up-router.ps1        # Router: chooses simple or advanced (Windows)
+│   └── post-up-router.sh         # Router: chooses simple or advanced (POSIX)
+├── azure.yaml                    # AZD config (dual services)
+├── .env.simple.template          # Simple path environment template
+├── .env.advanced.template        # Advanced path environment template
+└── data/                         # Sample PDF files
+```
+
+## Environment Variables
+
+### Setting Deployment Path
+
+```bash
+# Choose deployment path
+azd env set DEPLOYMENT_MODE simple       # Path 1
+azd env set DEPLOYMENT_MODE advanced     # Path 2
+
+# Optional: Control virtual network
+azd env set VNET_ENABLED true            # Enable VNet (both paths)
+azd env set VNET_ENABLED false           # Disable VNet (both paths, default)
+```
+
+### Deployment Outputs
+
+After `azd up`, both paths output these to your environment:
+- `AZURE_STORAGE_ACCOUNT_NAME` - Storage account name
+- `AZURE_FUNCTION_APP_NAME` - Simple path function app (or main app)
+- `DEPLOYMENT_MODE` - Which path was deployed
+- `RESOURCE_GROUP` - Resource group name
+
+**Advanced path only outputs:**
+- `AZURE_ADVANCED_FUNCTION_APP_NAME` - Advanced function app
+- `INGEST_CONTAINER_NAME` - Upload target for advanced path
+- `QUARANTINE_CONTAINER_NAME` - Invalid files go here
+- `CLASSIFIED_CONTAINER_NAME` - Valid classified files
+- `INGEST_SYSTEM_TOPIC_NAME` - Event Grid topic for advanced path
+
+

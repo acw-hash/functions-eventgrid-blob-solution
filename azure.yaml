@@ -7,16 +7,20 @@ hooks:
     postdeploy:
       windows:
         shell: pwsh
-        run: ./scripts/post-up.ps1
+        run: ./scripts/post-up-router.ps1
         interactive: true
         continueOnError: false
       posix:
         shell: sh
-        run: ./scripts/post-up.sh
+        run: ./scripts/post-up-router.sh
         interactive: true
         continueOnError: false
 services:
   processor:
     project: ./src
+    language: python
+    host: function
+  advanced:
+    project: ./src2
     language: python
     host: function

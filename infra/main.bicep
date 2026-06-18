@@ -14,15 +14,24 @@ param environmentName string
 })
 param location string
 param vnetEnabled bool
+@allowed(['simple', 'advanced'])
+@description('Deployment mode: simple (single processor) or advanced (validation + classification + SFTP)')
+param deploymentMode string = 'simple'
 param processorServiceName string = ''
+param advancedServiceName string = ''
 param processorUserAssignedIdentityName string = ''
+param advancedUserAssignedIdentityName string = ''
 param applicationInsightsName string = ''
 param appServicePlanName string = ''
+param advancedAppServicePlanName string = ''
 param logAnalyticsName string = ''
 param resourceGroupName string = ''
 param storageAccountName string = ''
 param processedContainerName string = 'processed-pdf'
 param unprocessedContainerName string = 'unprocessed-pdf'
+param ingestContainerName string = 'ingest'
+param quarantineContainerName string = 'quarantine'
+param classifiedContainerName string = 'classified'
 @description('Id of the user identity to be used for testing and debugging. This is not required in production. Leave empty if not needed.')
 param principalId string = deployer().objectId
 param vNetName string = ''
@@ -31,10 +40,12 @@ var abbrs = loadJsonContent('./abbreviations.json')
 var resourceToken = toLower(uniqueString(subscription().id, environmentName, location))
 var tags = { 'azd-env-name': environmentName }
 // Generate a unique function app name if one is not provided.
-var functionAppName = !empty(processorServiceName) ? processorServiceName : '${abbrs.webSitesFunctions}${resourceToken}'
+var functionAppName = !empty(processorServiceName) ? processorServiceName : '${abbrs.webSitesFunctions}processor-${resourceToken}'
+var advancedFunctionAppName = !empty(advancedServiceName) ? advancedServiceName : '${abbrs.webSitesFunctions}advanced-${resourceToken}'
 // Generate a unique container name that will be used for deployments.
 var deploymentStorageContainerName = 'app-package-${take(functionAppName, 32)}-${take(resourceToken, 7)}'
 var unprocessedPdfSystemTopicName = 'eventgridpdftopic'
+var ingestSystemTopicName = 'eventgridingesttopic'
 
 // Organize resources in a resource group
 resource rg 'Microsoft.Resources/resourceGroups@2024-03-01' = {
@@ -53,12 +64,37 @@ module processorUserAssignedIdentity 'br/public:avm/res/managed-identity/user-as
   }
 }
 
+module advancedUserAssignedIdentity 'br/public:avm/res/managed-identity/user-assigned-identity:0.4.1' = if (deploymentMode == 'advanced') {
+  name: 'advancedUserAssignedIdentity'
+  scope: rg
+  params: {
+    location: location
+    tags: tags
+    name: !empty(advancedUserAssignedIdentityName) ? advancedUserAssignedIdentityName : '${abbrs.managedIdentityUserAssignedIdentities}advanced-${resourceToken}'
+  }
+}
+
 // Create an App Service Plan to group applications under the same payment plan and SKU
 module appServicePlan 'br/public:avm/res/web/serverfarm:0.1.1' = {
   name: 'appserviceplan'
   scope: rg
   params: {
     name: !empty(appServicePlanName) ? appServicePlanName : '${abbrs.webServerFarms}${resourceToken}'
+    sku: {
+      name: 'FC1'
+      tier: 'FlexConsumption'
+    }
+    reserved: true
+    location: location
+    tags: tags
+  }
+}
+
+module advancedAppServicePlan 'br/public:avm/res/web/serverfarm:0.1.1' = if (deploymentMode == 'advanced') {
+  name: 'advancedappserviceplan'
+  scope: rg
+  params: {
+    name: !empty(advancedAppServicePlanName) ? advancedAppServicePlanName : '${abbrs.webServerFarms}adv-${resourceToken}'
     sku: {
       name: 'FC1'
       tier: 'FlexConsumption'
@@ -98,6 +134,36 @@ module processor 'app/processor.bicep' = {
   }
 }
 
+// The advanced application backend for validation and classification (only in advanced mode)
+module advancedProcessor 'app/processor.bicep' = if (deploymentMode == 'advanced') {
+  name: 'advancedProcessor'
+  scope: rg
+  params: {
+    name: advancedFunctionAppName
+    serviceName: 'advanced'
+    location: location
+    tags: tags
+    applicationInsightsName: monitoring.outputs.name
+    appServicePlanId: advancedAppServicePlan.outputs.resourceId
+    runtimeName: 'python'
+    runtimeVersion: '3.12'
+    storageAccountName: storage.outputs.name
+    enableBlob: storageEndpointConfig.enableBlob
+    enableQueue: storageEndpointConfig.enableQueue
+    enableTable: storageEndpointConfig.enableTable
+    deploymentStorageContainerName: deploymentStorageContainerName
+    identityId: advancedUserAssignedIdentity.outputs.resourceId
+    identityClientId: advancedUserAssignedIdentity.outputs.clientId
+    virtualNetworkSubnetId: vnetEnabled ? serviceVirtualNetwork.outputs.appSubnetID : ''
+    appSettings: {
+        AdvancedProcessorSTORAGE__accountName: storage.outputs.name
+        AdvancedProcessorSTORAGE__credential : 'managedidentity'
+        AdvancedProcessorSTORAGE__serviceUri: storage.outputs.primaryBlobEndpoint
+        AdvancedProcessorSTORAGE__clientId: advancedUserAssignedIdentity.outputs.clientId
+      }
+  }
+}
+
 // Define the configuration object locally to pass to the modules
 var storageEndpointConfig = {
   enableBlob: true  // Required for AzureWebJobsStorage, .zip deployment, Event Hubs trigger and Timer trigger checkpointing
@@ -123,6 +189,22 @@ module rbac 'app/rbac.bicep' = {
   }
 }
 
+// Role Assignments for Advanced Identity (only in advanced mode)
+module rbacAdvanced 'app/rbac.bicep' = if (deploymentMode == 'advanced') {
+  name: 'rbacAssignmentsAdvanced'
+  scope: rg
+  params: {
+    storageAccountName: storage.outputs.name
+    appInsightsName: monitoring.outputs.name
+    managedIdentityPrincipalId: advancedUserAssignedIdentity.outputs.principalId
+    userIdentityPrincipalId: ''
+    enableBlob: storageEndpointConfig.enableBlob
+    enableQueue: storageEndpointConfig.enableQueue
+    enableTable: storageEndpointConfig.enableTable
+    allowUserIdentityPrincipal: false
+  }
+}
+
 // Backing storage for Azure functions backend processor
 module storage 'br/public:avm/res/storage/storage-account:0.8.3' = {
   name: 'storage'
@@ -137,13 +219,19 @@ module storage 'br/public:avm/res/storage/storage-account:0.8.3' = {
       defaultAction: vnetEnabled ? 'Deny' : 'Allow'
       bypass: 'AzureServices' // Even with VNet enabled, we need to allow event grid to access the storage account to create event subscription
     }
+    enableHierarchicalNamespace: deploymentMode == 'advanced' ? true : false // Required for SFTP in advanced path
+    enableSftp: deploymentMode == 'advanced' ? true : false
+    isLocalUserEnabled: deploymentMode == 'advanced' ? true : false
     blobServices: {
-      containers: [{name: deploymentStorageContainerName}, {name: processedContainerName}, {name: unprocessedContainerName}]
+      containers: concat(
+        [{name: deploymentStorageContainerName}],
+        deploymentMode == 'simple' ? [{name: processedContainerName}, {name: unprocessedContainerName}] : [],
+        deploymentMode == 'advanced' ? [{name: ingestContainerName}, {name: quarantineContainerName}, {name: classifiedContainerName}] : []
+      )
     }
     minimumTlsVersion: 'TLS1_2'  // Enforcing TLS 1.2 for better security
     location: location
     tags: tags
-    
   }
 }
 
@@ -197,11 +285,23 @@ module monitoring 'br/public:avm/res/insights/component:0.6.0' = {
   }
 }
 
-module eventgripdftopic 'br/public:avm/res/event-grid/system-topic:0.6.1' = {
+module eventgripdftopic 'br/public:avm/res/event-grid/system-topic:0.6.1' = if (deploymentMode == 'simple') {
   name: 'eventgripdf'
   scope: rg
   params: {
     name: unprocessedPdfSystemTopicName
+    location: location
+    tags: tags
+    source: storage.outputs.resourceId
+    topicType: 'Microsoft.Storage.StorageAccounts'
+  }
+}
+
+module eventgridingesttopic 'br/public:avm/res/event-grid/system-topic:0.6.1' = if (deploymentMode == 'advanced') {
+  name: 'eventgridingest'
+  scope: rg
+  params: {
+    name: ingestSystemTopicName
     location: location
     tags: tags
     source: storage.outputs.resourceId
@@ -217,5 +317,12 @@ output SERVICE_PROCESSOR_BASE_URL string = processor.outputs.SERVICE_PROCESSOR_B
 output RESOURCE_GROUP string = rg.name
 output AZURE_FUNCTION_APP_NAME string = processor.outputs.SERVICE_PROCESSOR_NAME
 output AZURE_STORAGE_ACCOUNT_NAME string = storage.outputs.name
+output DEPLOYMENT_MODE string = deploymentMode
 output UNPROCESSED_PDF_CONTAINER_NAME string = unprocessedContainerName
 output UNPROCESSED_PDF_SYSTEM_TOPIC_NAME string = unprocessedPdfSystemTopicName
+output SERVICE_ADVANCED_BASE_URL string = deploymentMode == 'advanced' ? advancedProcessor.outputs.SERVICE_PROCESSOR_BASE_URL : ''
+output AZURE_ADVANCED_FUNCTION_APP_NAME string = deploymentMode == 'advanced' ? advancedProcessor.outputs.SERVICE_PROCESSOR_NAME : ''
+output INGEST_CONTAINER_NAME string = ingestContainerName
+output QUARANTINE_CONTAINER_NAME string = quarantineContainerName
+output CLASSIFIED_CONTAINER_NAME string = classifiedContainerName
+output INGEST_SYSTEM_TOPIC_NAME string = ingestSystemTopicName

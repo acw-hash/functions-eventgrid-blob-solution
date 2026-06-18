@@ -13,6 +13,9 @@
     },
     "vnetEnabled": {
       "value": "${VNET_ENABLED}"
+    },
+    "deploymentMode": {
+      "value": "${DEPLOYMENT_MODE}"
     }
   }
 }

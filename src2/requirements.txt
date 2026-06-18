@@ -1,0 +1,7 @@
+# Azure Functions Worker
+azure-functions>=1.23.0
+
+# Azure SDK packages for blob storage and authentication
+azurefunctions-extensions-bindings-blob>=1.1.1
+azure-storage-blob>=12.0.0
+azure-identity>=1.12.0
